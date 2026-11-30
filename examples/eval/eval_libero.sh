@@ -40,6 +40,7 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 # the model on this GPU: its arguments, its sizes, its answer parser and its image tokens
 # shellcheck source=../models/qwen3_8_27b_pear/qwen3_8_27b.sh
 source "$MODEL_FILE"
+ROLLOUT_GPUS_PER_NODE=${ROLLOUT_GPUS_PER_NODE:-$GPUS_PER_NODE}
 
 # what the Ray workers read, next to the variables of pear/configs/base.yaml
 ENV_VAR=+ray_kwargs.ray_init.runtime_env.env_vars
@@ -76,7 +77,7 @@ DATA_ARGS=(
 
 ROLLOUT_ARGS=(
   actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES"
-  actor_rollout_ref.rollout.n_gpus_per_node="$GPUS_PER_NODE"
+  actor_rollout_ref.rollout.n_gpus_per_node="$ROLLOUT_GPUS_PER_NODE"
   actor_rollout_ref.rollout.n="$N"
   actor_rollout_ref.rollout.max_model_len="$MAX_MODEL_LEN"
   +actor_rollout_ref.rollout.limit_images="$LIMIT_IMAGES"
@@ -107,6 +108,9 @@ RAY_ARGS=(
   "$ENV_VAR.VERL_FILE_LOGGER_PATH=$RUN/metrics_$START_TIME.jsonl"
   "${FAMILY_ARGS[@]}"
 )
+if [[ -n ${PEAR_SFT_CAPTURE_DIR:-} ]]; then
+  RAY_ARGS+=("$ENV_VAR.PEAR_SFT_CAPTURE_DIR=$(readlink -m "$PEAR_SFT_CAPTURE_DIR")")
+fi
 
 # ---- launch ----
 mkdir -p "$RUN"

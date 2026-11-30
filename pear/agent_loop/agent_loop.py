@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from pear.agent_loop.episode import EndReason, Episode
 from pear.agent_loop.protocol import InvalidAction
 from pear.agent_loop.tool_parser import NoToolCall
 from pear.monitor.progress_tracker import ProgressTracker
+from pear.sft.capture import TrajectoryCapture
 from pear.sim.env import EpisodeLost
 from pear.utils.file_utils import append_line
 from pear.utils.logging_utils import get_logger
@@ -28,6 +30,7 @@ class PearAgentLoop(ToolAgentLoop):
     # restarts of a trajectory whose environment state was lost (its environment process crashed): a third lost run
     # in a row fails the trajectory (and so its group)
     MAX_RESTARTS = 2
+    capture: TrajectoryCapture | None = None  # only set for runs launched with collection enabled
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -47,8 +50,10 @@ class PearAgentLoop(ToolAgentLoop):
         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
         # trajectory starts over in a new episode, the lost run discarded
+        capture_dir = os.environ.get("PEAR_SFT_CAPTURE_DIR")
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
+            self.capture = TrajectoryCapture() if capture_dir else None
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -76,6 +81,9 @@ class PearAgentLoop(ToolAgentLoop):
         # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
         # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
         output.extra_fields["episode"] = self.episode.record()
+        output.extra_fields["episode"]["end_reason"] = self.end_reason.value
+        if self.capture is not None and self.episode.success:
+            await self.loop.run_in_executor(None, self.capture.save, Path(capture_dir), self.episode)
 
         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
         # verl's batch)
@@ -104,11 +112,14 @@ class PearAgentLoop(ToolAgentLoop):
 
         # the initial observation: the task instruction and the first frames
         content, result = await self.tool.open(self.episode)
+        system_prompt = self.tool.system_prompt(result)
+        if self.capture is not None:
+            self.capture.system_prompt = system_prompt
 
         agent_data.image_data = []
         self._add_messages(
             agent_data,
-            {"role": "system", "content": self.tool.system_prompt(result)},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         )
 
@@ -164,6 +175,10 @@ class PearAgentLoop(ToolAgentLoop):
                 return AgentState.TERMINATED
 
         self.episode.update(result)
+        if self.capture is not None:
+            # The parent loop already decoded the single-turn output into the assistant message.
+            observation, answer = agent_data.messages[-2:]
+            self.capture.add_turn(observation, answer, action)
 
         if self.episode.done:
             self.end_reason = EndReason.ENV

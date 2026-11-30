@@ -59,5 +59,5 @@ class RunConfig:
         replica_n = rollout.nnodes * rollout.n_gpus_per_node // rollout.tensor_model_parallel_size
 
         rollout.max_num_seqs = sizes.seqs_per_session * sizes.sessions_per_replica
-        rollout.agent.num_workers = replica_n * rollout.max_num_seqs // sizes.seqs_per_agent_worker
+        rollout.agent.num_workers = max(1, replica_n * rollout.max_num_seqs // sizes.seqs_per_agent_worker)
         self.config.trainer.v1.sampler.max_inflight_sessions = replica_n * sizes.sessions_per_replica

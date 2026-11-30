@@ -61,6 +61,8 @@ class Run:
         ((7, 8, 8, 40), (80, 70, 280)),
         ((3, 4, 8, 40), (80, 10, 40)),
         ((3, 4, 4, 35), (70, 26, 105)),
+        # one teacher replica doing a single rollout at a time for data collection
+        ((1, 4, 4, 1), (2, 1, 1)),
     ],
 )
 def test_a_run_s_sizes_set_a_replica_s_slots_the_agent_loop_s_processes_and_the_session_cap(machines, sizes):
