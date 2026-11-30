@@ -37,7 +37,7 @@ OBJECT_STORE_GB=${OBJECT_STORE_GB:-64}
 # shellcheck disable=SC2174  # the mode is for the directory named, not for the parents -p makes
 mkdir -p -m 700 "$LOCAL_DIR"
 export RAY_TMPDIR=${RAY_TMPDIR:-$LOCAL_DIR/ray}
-GPU_N=$(nvidia-smi -L | wc -l)
+GPU_N=${GPU_N:-$(nvidia-smi -L | wc -l)}
 RAY=$VERL_ENV/bin/ray
 # Ray's processes import from it: the sitecustomize.py that presizes the descriptor table, which the raylet and
 # gcs_server inherit
