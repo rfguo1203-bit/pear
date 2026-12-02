@@ -55,8 +55,10 @@ def test_merge_recovers_exact_lora_scope_and_preserves_processor(tmp_path):
                 parameter.fill_(0.125)
     (checkpoint / "fsdp_config.json").write_text(json.dumps({"fsdp_version": 2, "world_size": 1}))
     (checkpoint / "lora_train_meta.json").write_text(json.dumps({"r": 2, "lora_alpha": 4, "task_type": "CAUSAL_LM"}))
+    # The veRL merger reconstructs BF16 shards before PEFT merges them in FP32.
+    lora.to(torch.bfloat16)
     torch.save(lora.state_dict(), checkpoint / "model_world_size_1_rank_0.pt")
-    expected = lora.merge_and_unload(safe_merge=True).to(torch.bfloat16)
+    expected = lora.float().merge_and_unload(safe_merge=True).to(torch.bfloat16)
 
     output = tmp_path / "output"
     export_checkpoint(checkpoint, output)
