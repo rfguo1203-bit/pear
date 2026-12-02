@@ -91,3 +91,33 @@ MODEL=$sft_model RUN=$pilot/eval-sft EVAL_STEP=$sft_step \
 如果训练的是 `TARGET=reasoning`，把两次评估的 `ENABLE_THINKING` 都设为 `true`，并使用相同的 response
 预算。比较脚本报告成功数、逐初始状态的成败变化、解析失败和预算耗尽次数。少量留出评估适合定位链路问题和判断初步训练
 信号。要估计提升幅度，应增加状态数并重复评估。
+
+## LoRA 训练和导出
+
+`TRAIN_CAPTURE` 可以直接指向已经去重的成功轨迹目录。使用一个新的 `RUN`，先跑一次更新确认 checkpoint
+生成。需要使用其他本地 2B 权重时，通过 `MODEL` 指定其目录。
+
+```bash
+export TRAIN_CAPTURE=/path/to/deduplicated/trajectories
+lora_smoke=$WORK_DIR/runs/libero-lora-smoke
+RUN=$lora_smoke bash examples/sft/train_qwen3_5_2b_lora.sh trainer.total_training_steps=1
+```
+
+默认使用 2 张 GPU、全局 batch 4、LoRA rank 16、alpha 32、学习率 `1e-4`。适配层位于语言模型的注意力、
+Gated DeltaNet 和 MLP 投影。视觉编码器保持冻结。默认 `TARGET=action` 和完整轨迹。若预检报序列超长，
+可以提高 `MAX_LENGTH`，或为训练设置 `TURNS_PER_SAMPLE=8` 并在 dev 上复测；分段会减少历史上下文。
+
+```bash
+lora_run=$WORK_DIR/runs/libero-lora
+RUN=$lora_run EPOCHS=3 bash examples/sft/train_qwen3_5_2b_lora.sh
+
+lora_step=$(cat "$lora_run/checkpoints/latest_checkpointed_iteration.txt")
+lora_model=$lora_run/merged-step-$lora_step
+bash examples/sft/export_qwen3_5_2b_lora.sh \
+  "$lora_run/checkpoints/global_step_$lora_step" "$lora_model"
+```
+
+也可以将上面的训练目录和 step 换成单步验证目录，或换成 dev 成功率最高的 checkpoint。导出使用 CPU，
+从训练分片重建基础权重和 adapter，用 FP32 合并，再保存 BF16 权重和 processor。输出目录应为新路径，
+并在导出过程中为临时副本预留磁盘空间。输出下的 `lora_adapter/` 可以与训练时的基础模型配对复用。
+闭环评估时用 `MODEL=$lora_model`，其余设置与原始 2B 评测一致。若训练 `TARGET=reasoning`，两端评测都开启推理。
