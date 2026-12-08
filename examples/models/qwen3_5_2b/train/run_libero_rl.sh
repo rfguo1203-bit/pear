@@ -21,6 +21,8 @@ MAX_RESPONSE=32768, SESSIONS_PER_REPLICA=4, ENABLE_THINKING=false.
 Set ENABLE_THINKING to match the SFT evaluation. When enabling in-training
 validation, supply VAL_EPISODES with a separate dev split. Keep the test split
 for a paired evaluation after exporting an RL checkpoint.
+Set LIBERO_SCENE_REUSE=1 to try the previous simulator's scene before replaying
+the episode history. The default (0) replays on every call.
 
 --dry-run prints the launch command without starting Ray or requiring weights on disk.
 EOF
@@ -52,6 +54,7 @@ EPOCHS=${EPOCHS:-100}
 MAX_PROMPT=${MAX_PROMPT:-4096}
 MAX_RESPONSE=${MAX_RESPONSE:-32768}
 LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-16}
+LIBERO_SCENE_REUSE=${LIBERO_SCENE_REUSE:-0}
 
 for key in ACTOR_GPUS BATCH N STEPS EPOCHS MAX_PROMPT MAX_RESPONSE LIBERO_SERVERS_PER_NODE; do
   if [[ ! ${!key} =~ ^[1-9][0-9]*$ ]]; then
@@ -128,6 +131,7 @@ ARGS=(
   "$WORKER_ENV.LIBERO_CONFIG_PATH='$WORK_DIR/envs/libero/etc/libero'"
   "$WORKER_ENV.LIBERO_PYTHON='$WORK_DIR/envs/libero/bin/python'"
   "$WORKER_ENV.LIBERO_MESA_DIR='$WORK_DIR/envs/mesa'"
+  "$WORKER_ENV.LIBERO_SCENE_REUSE='$LIBERO_SCENE_REUSE'"
 )
 
 COMMAND=("$VERL_ENV/bin/python" -m pear.trainer.main "${ARGS[@]}" "$@")

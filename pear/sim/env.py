@@ -80,10 +80,18 @@ class StatelessEnv(BaseEnv):
     CLIENT_CLASS_PATH = "pear.sim.client.StatelessClient"
     ROLLOUT_TIMEOUT_S: float  # how long one call (a replay and an action) may take before its process counts as hung
 
+    @classmethod
+    def scene_reuse_enabled(cls) -> bool:
+        """Whether the client can prefer the server that ran the episode's previous call."""
+        return False
+
     @abstractmethod
     def rollout(self, history: list[Any], action: Any) -> EnvResult:
         """Replays ``history`` (the native actions so far), carries out ``action`` (None: no action, the episode's
         initial observation) and returns the result."""
+
+    def rollout_request(self, request: dict[str, Any]) -> EnvResult:
+        return self.rollout(request["history"], request["action"])
 
     @classmethod
     def run(cls, conn: Connection) -> None:
@@ -100,7 +108,9 @@ class StatelessEnv(BaseEnv):
                 args_key = json.dumps(request["env_args"], sort_keys=True)
                 if args_key not in env_by_args:
                     env_by_args[args_key] = cls(**request["env_args"])
-                reply = env_by_args[args_key].rollout(request["history"], request["action"])
+                reply = env_by_args[args_key].rollout_request(request)
+            except SceneCacheMiss:
+                reply = {"scene_cache_miss": True}
             except Exception:  # reported to the client: the trajectory fails with it
                 reply = {"error": traceback.format_exc()}
 
@@ -164,6 +174,10 @@ class StatefulEnv(BaseEnv):
         finally:
             if env is not None:
                 env.close()
+
+
+class SceneCacheMiss(RuntimeError):
+    """A reuse-only request found no matching scene and did not execute its action."""
 
 
 class EpisodeLost(RuntimeError):

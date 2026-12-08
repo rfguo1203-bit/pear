@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pear
-from pear.sim.env import StatelessEnv
+from pear.sim.env import SceneCacheMiss, StatelessEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.server import ServerPool
 
@@ -77,6 +77,21 @@ class EchoEnv(StatelessEnv):
         actions = [] if action is None else [action]
         return {"pid": os.getpid(), "context": self.context_args, "task": self.task, "history": list(history),
                 "actions": actions}
+
+
+class ReusingEchoEnv(EchoEnv):
+    @classmethod
+    def scene_reuse_enabled(cls):
+        return True
+
+    def rollout_request(self, request):
+        uid, history = request["scene_uid"], request["history"]
+        reused = request["require_cached_scene"]
+        if reused and getattr(self, "cached", None) != (uid, history):
+            raise SceneCacheMiss
+        result = self.rollout(history, request["action"])
+        self.cached = uid, history + result["actions"]
+        return {**result, "done": False, "scene_reused": reused}
 
 
 class UnimportableEchoEnv(EchoEnv):
@@ -170,6 +185,50 @@ def test_the_episodes_share_the_servers_each_call_its_own(servers):
     for task, results in enumerate(trajectories):  # every result is its own call's
         assert [result["history"] for result in results] == [[], [f"{task}-0"], [f"{task}-0", f"{task}-1"]]
     assert len({result["pid"] for results in trajectories for result in results}) == SLOT_N
+
+
+def test_scene_preference_falls_back_when_busy_evicted_or_crashed(servers, tmp_path):
+    servers.env_class = importlib.import_module("echo_env").ReusingEchoEnv
+    servers.start(server_n=SLOT_N)
+    client = servers.client
+
+    async def play():
+        opened = await client.open("e", {"task": 1})
+        hit = await client.step("e", "first")
+        assert hit["scene_reused"] and hit["pid"] == opened["pid"]
+
+        # Hold the preferred server as if it were serving a different caller.
+        first_server = client.last_server_by_uid["e"]
+        held = await client.server_pool.acquire.remote(first_server)
+        try:
+            migrated = await client.step("e", "second")
+        finally:
+            await client.server_pool.release.remote(held)
+        assert not migrated["scene_reused"] and migrated["pid"] != opened["pid"]
+        assert migrated["history"] == ["first"]
+
+        # A fresh episode on the preferred server evicts the previous scene.
+        other_server = client.last_server_by_uid["e"]
+        held = await client.server_pool.acquire.remote(first_server)
+        try:
+            other = await client.open("other", {"task": 1})
+        finally:
+            await client.server_pool.release.remote(held)
+        assert other["pid"] == migrated["pid"] and client.last_server_by_uid["other"] == other_server
+        replayed = await client.step("e", "third")
+        assert not replayed["scene_reused"] and replayed["pid"] == opened["pid"]
+        assert replayed["history"] == ["first", "second"]
+
+        crash_once = {"do": "exit", "once": str(tmp_path / "crashed")}
+        recovered = await client.step("e", crash_once)
+        assert not recovered["scene_reused"] and recovered["pid"] == migrated["pid"]
+        assert recovered["history"] == ["first", "second", "third"]
+        following = await client.step("e", "fourth")
+        assert following["scene_reused"] and following["history"] == ["first", "second", "third", crash_once]
+        await client.close("e")
+        assert "e" not in client.last_server_by_uid
+
+    asyncio.run(play())
 
 
 @pytest.mark.parametrize("what", ["exit", "hang"])

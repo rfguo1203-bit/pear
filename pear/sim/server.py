@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from enum import Enum
 from pathlib import Path
@@ -86,6 +87,8 @@ class Server:
             try:
                 reply = await self._call(index, request, self.env_class.ROLLOUT_TIMEOUT_S)
             except EpisodeLost as exc:  # its process ended or hung: its daemon starts it again
+                if "scene_uid" in request:  # the client can retry this call on a different server
+                    raise
                 last_error = exc
                 continue
             self._release(index)
@@ -218,7 +221,8 @@ class ServerPool:
         # Ray starts a server that went away again, wherever it finds the resources
         server_class = ray.remote(Server).options(max_restarts=self.SERVER_MAX_RESTARTS, **env_class.SERVER_RESOURCES)
         self.servers = [server_class.remote(env_class, config) for _ in range(server_n)]
-        self.free_servers: asyncio.Queue[ActorHandle] = asyncio.Queue()
+        self.free_servers: deque[ActorHandle] = deque()
+        self.server_available = asyncio.Condition()
 
     @classmethod
     def start(cls, env_class: type[BaseEnv], config: dict) -> ActorHandle:
@@ -257,15 +261,24 @@ class ServerPool:
         for index in range(max(process_ns)):
             for server, process_n in zip(self.servers, process_ns):
                 if index < process_n:
-                    self.free_servers.put_nowait(server)
+                    await self.release(server)
 
-    async def acquire(self) -> ActorHandle:
-        """Takes a free server off the free list (waiting for one) and returns it."""
-        return await self.free_servers.get()
+    async def acquire(self, preferred: ActorHandle | None = None, avoid: ActorHandle | None = None) -> ActorHandle:
+        """Selects a free server, preferring a cache hit and using another server after a miss if one is free."""
+        async with self.server_available:
+            await self.server_available.wait_for(lambda: self.free_servers)
+            if preferred is not None and preferred in self.free_servers:
+                server = preferred
+            else:
+                server = next((candidate for candidate in self.free_servers if candidate != avoid), self.free_servers[0])
+            self.free_servers.remove(server)
+            return server
 
     async def release(self, server: ActorHandle) -> None:
         """Puts ``server`` back in the free list (on the pool's event loop, like every change of the list)."""
-        self.free_servers.put_nowait(server)
+        async with self.server_available:
+            self.free_servers.append(server)
+            self.server_available.notify()
 
     @staticmethod
     def name_of(env_class: type[BaseEnv]) -> str:

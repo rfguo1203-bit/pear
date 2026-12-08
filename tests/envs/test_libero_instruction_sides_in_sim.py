@@ -2,6 +2,7 @@ import os
 import pickle
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from pear.envs.libero.env import LiberoEnv
@@ -74,3 +75,42 @@ def test_the_instruction_names_the_sides_as_the_frames_show_them(result_by_task)
     assert result_by_task[TASK_NO_SIDES]["instruction"] == (
         "put both the alphabet soup and the tomato sauce in the basket"
     )
+
+
+def test_libero_reused_scene_matches_full_replay(tmp_path):
+    [process], _ = LiberoEnv.setup_env(ServerContext({}, tmp_path, [], print))
+    process.variables["LIBERO_SCENE_REUSE"] = "1"
+    env_args = {"suite": SUITE, "task_id": TASK_PLATES, "trial_id": TRIAL}
+    action = {part: dict.fromkeys(quantities, 0.0) for part, quantities in LiberoEnv.SCHEMA.items()}
+    action["arm"]["z"] = 1.0
+    action["gripper"]["width"] = -1.0
+
+    def call(history, action=None, **reuse):
+        request = {"env_args": env_args, "history": history, "action": action, **reuse}
+        result = pickle.loads(process.call(request, LiberoEnv.ROLLOUT_TIMEOUT_S))
+        assert "error" not in result, result
+        return result
+
+    process.start()
+    try:
+        assert process.wait_ready(LiberoEnv.START_TIMEOUT_S), process.log_path
+        opened = call([], scene_uid="episode", require_cached_scene=False)
+        assert not opened["scene_reused"]
+        first = call([], action, scene_uid="episode", require_cached_scene=True)
+        assert first["scene_reused"] and first["executed"] and not first["done"]
+        assert call([], action, scene_uid="episode", require_cached_scene=True) == {"scene_cache_miss": True}
+        assert call(first["actions"], action, scene_uid="sibling", require_cached_scene=True) == {
+            "scene_cache_miss": True
+        }
+
+        cached = call(first["actions"], action, scene_uid="episode", require_cached_scene=True)
+        replay = call(first["actions"], action)
+        assert cached["scene_reused"] and not replay["scene_reused"]
+        for name in ("state", "rewards", "done", "executed", "outcome", "instruction"):
+            assert cached[name] == replay[name]
+        np.testing.assert_allclose(cached["actions"], replay["actions"], atol=1e-9, rtol=0)
+        assert len(cached["images"]) == len(replay["images"]) == len(LiberoEnv.CAMERAS)
+        for frame, expected in zip(cached["images"], replay["images"]):
+            np.testing.assert_array_equal(np.asarray(frame), np.asarray(expected))
+    finally:
+        process.close()

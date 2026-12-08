@@ -62,6 +62,7 @@ class FakeClient:
             "instruction": "stack the bowls",
             "env_end_reason": "success" if done else None,
             "standard_camera": True,
+            "scene_reused": False,
             "subtask_score": None,
             "subtask_info": None,
         }

@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 
 from pear.envs.libero.controller import MotionController
-from pear.sim.env import StatelessEnv
+from pear.sim.env import SceneCacheMiss, StatelessEnv
 from pear.sim.process import SimulatorProcess
 from pear.sim.schemas import EnvResult, ServerContext
 
@@ -27,6 +27,10 @@ from pear.sim.schemas import EnvResult, ServerContext
 # imports it for setup_env and CAMERAS), and mujoco and robosuite only after _bind_rendering chose the GL device
 
 logger = logging.getLogger(__name__)
+
+
+class LiberoResult(EnvResult):
+    scene_reused: bool
 
 
 class LiberoEnv(StatelessEnv):
@@ -63,11 +67,14 @@ class LiberoEnv(StatelessEnv):
     SCHEMA = MotionController.SCHEMA
     CAMERAS = ("agentview", "wrist")  # the frames of an observation, in this order
     ENVIRONMENT_PROMPT = Path(__file__).with_name("environment_prompt.md").read_text().strip()
+    LOG_KEYS = ("scene_reused",)
     # beyond this the simulator process is hung, even in a replay of the longest episode (520 steps)
     ROLLOUT_TIMEOUT_S = 180.0
 
     # LIBERO benchmark object per suite (instruction, bddl file, init states), process-wide
     _benchmark_by_suite: dict[str, Any] = {}
+    # Each simulator process serves one call at a time and retains at most one scene across tasks and trials.
+    _resident_env: LiberoEnv | None = None
 
     def __init__(self, suite: str, task_id: int, trial_id: int) -> None:
         if suite not in self.MAX_STEP_N_BY_SUITE:
@@ -80,7 +87,8 @@ class LiberoEnv(StatelessEnv):
         self.task_id = int(task_id)
         self.trial_id = int(trial_id)
 
-        self.scene: Any = None  # the OffScreenRenderEnv of the current call
+        self.scene: Any = None
+        self._cached_scene: tuple[str, np.ndarray, dict[str, np.ndarray]] | None = None
         self._render_cache: dict[tuple, Any] = {}
 
         self._scene_cls = self._bind_rendering()
@@ -128,19 +136,53 @@ class LiberoEnv(StatelessEnv):
     def task_name(cls, env_args: dict[str, Any]) -> str:
         return f"{env_args['suite']}/task_{env_args['task_id']}"
 
-    def rollout(self, history: list[list[float]], action: dict[str, Any] | None) -> EnvResult:
-        """Replays ``history`` (native actions) unrendered from the episode's initial state and carries out ``action``
-        (None: the initial observation) within the suite's step budget."""
+    @classmethod
+    def scene_reuse_enabled(cls) -> bool:
+        return os.environ.get("LIBERO_SCENE_REUSE") == "1"
+
+    def rollout_request(self, request: dict[str, Any]) -> EnvResult:
+        if self.scene_reuse_enabled() and "scene_uid" in request:
+            return self.rollout(
+                request["history"],
+                request["action"],
+                scene_uid=request["scene_uid"],
+                require_cached_scene=request["require_cached_scene"],
+            )
+        return super().rollout_request(request)
+
+    def rollout(
+        self,
+        history: list[list[float]],
+        action: dict[str, Any] | None,
+        *,
+        scene_uid: str | None = None,
+        require_cached_scene: bool = False,
+    ) -> LiberoResult:
+        """Carries out one action from a matching live scene or a replay of the confirmed native actions."""
         max_step_n = self.MAX_STEP_N_BY_SUITE[self.suite]
         history = np.asarray(history, dtype=np.float64).reshape(-1, self.ACTION_DIM)
         if len(history) > max_step_n:
             raise ValueError(f"{len(history)} history actions exceed the {self.suite} budget of {max_step_n} steps")
 
-        try:
-            observation = self._open_scene()
+        cached = self._cached_scene
+        if require_cached_scene and (
+            self.scene is None or cached is None or cached[0] != scene_uid or not np.array_equal(cached[1], history)
+        ):
+            raise SceneCacheMiss
 
-            for native_action in history:  # as executed: no discretization of the gripper (0 holds it)
-                observation = self._step(native_action)
+        # Once execution starts, a failed call cannot leave its partially advanced scene available for reuse.
+        self._cached_scene = None
+        try:
+            if require_cached_scene:
+                assert cached is not None
+                observation = cached[2]
+            else:
+                resident = LiberoEnv._resident_env
+                if resident is not None and resident is not self:
+                    resident._close_scene()
+                observation = self._open_scene()
+                for native_action in history:  # as executed: no discretization of the gripper (0 holds it)
+                    observation = self._step(native_action)
 
             actions: list[list[float]] = []
             rewards: list[float] = []
@@ -152,7 +194,7 @@ class LiberoEnv(StatelessEnv):
                         self.scene, observation, action
                     ).move(max_step_n - len(history))
 
-            result: EnvResult = {
+            result: LiberoResult = {
                 "images": None,  # the frames come below, while the episode goes on
                 "state": MotionController.state(self.scene, observation),
                 "actions": actions,
@@ -165,8 +207,10 @@ class LiberoEnv(StatelessEnv):
                     lambda match: self.MIRRORED_SIDE_BY_SIDE[match.group(1)],
                     str(self._benchmark().get_task(self.task_id).language),
                 ),
+                "scene_reused": require_cached_scene,
             }
             if not done:
+                physics_observation = observation
                 if len(history) or actions:  # the reset rendered its last step, the replay and the action nothing
                     observation = self.scene.env._get_observations(force_update=True)
 
@@ -179,8 +223,13 @@ class LiberoEnv(StatelessEnv):
                     )
                     for camera in self.CAMERAS
                 ]
+                if scene_uid is not None:
+                    executed_history = np.concatenate((history, np.asarray(actions).reshape(-1, self.ACTION_DIM)))
+                    self._cached_scene = scene_uid, executed_history, physics_observation
+                    LiberoEnv._resident_env = self
         finally:
-            self._close_scene()  # drop the EGL renderer and the MuJoCo scene: idle episodes hold no memory
+            if self._cached_scene is None:
+                self._close_scene()
 
         return result
 
@@ -255,6 +304,9 @@ class LiberoEnv(StatelessEnv):
         return observation
 
     def _close_scene(self) -> None:
+        self._cached_scene = None
+        if LiberoEnv._resident_env is self:
+            LiberoEnv._resident_env = None
         if self.scene is not None:
             self.scene.close()
             self.scene = None
