@@ -30,9 +30,10 @@ def write_worker_pid(_episode: replay.Episode, _cameras: tuple[str, ...], output
 class ReplayTest(unittest.TestCase):
     def test_parallel_replay_dispatches_selected_episodes_to_child_processes(self) -> None:
         row = {"extra_fields": {"episode": episode_dump()}}
+        failed_row = {"extra_fields": {"episode": dict(episode_dump(), success=False)}}
         with tempfile.TemporaryDirectory() as directory:
             dump = Path(directory) / "eval_800.jsonl"
-            dump.write_text((json.dumps(row) + "\n") * 4, encoding="utf-8")
+            dump.write_text("\n".join(map(json.dumps, [row, failed_row, row, row])) + "\n", encoding="utf-8")
             output = Path(directory) / "videos"
             argv = [str(dump), "--output-dir", str(output), "--workers", "2", "--limit", "3"]
             with patch.object(replay, "render_and_report", write_worker_pid):
@@ -43,7 +44,11 @@ class ReplayTest(unittest.TestCase):
             files = sorted(output.glob("*.mp4"))
             self.assertEqual(
                 [path.name for path in files],
-                [f"line_{line:06d}_libero_object_task_09_trial_26_both.mp4" for line in range(1, 4)],
+                [
+                    "line_000001_libero_object_task_09_trial_26_both_success.mp4",
+                    "line_000002_libero_object_task_09_trial_26_both_failure.mp4",
+                    "line_000003_libero_object_task_09_trial_26_both_success.mp4",
+                ],
             )
             for path in files:
                 self.assertNotEqual(int(path.read_text(encoding="utf-8")), os.getpid())

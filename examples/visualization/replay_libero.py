@@ -263,7 +263,8 @@ def main(argv: list[str] | None = None, *, in_simulator: bool = False) -> int:
             if args.dry_run:
                 continue
             output_dir.mkdir(parents=True, exist_ok=True)
-            output = output_dir / f"{episode.name}_{args.camera}.mp4"
+            outcome = "success" if episode.success else "failure"
+            output = output_dir / f"{episode.name}_{args.camera}_{outcome}.mp4"
             if pool is None:
                 render_and_report(episode, cameras, output)
             else:

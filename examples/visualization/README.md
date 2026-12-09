@@ -25,7 +25,8 @@ PYTHON="$WORK_DIR/envs/libero/bin/python"
 The default output is one H.264 MP4 per JSONL row under `val_dumps/eval_800_videos/`. The left view is `agentview` and
 the right view is `wrist`, both in PEAR's evaluation orientation. Use `--camera agentview` or `--camera wrist` for a single
 view, `--line 12` for a 1-based file line, `--limit 5` for a small batch, or `--output-dir /path/to/videos` for a different
-destination. A completed render atomically replaces an existing MP4 with the same name.
+destination. The filename ends in `_success.mp4` or `_failure.mp4` according to the original evaluation result. A completed
+render atomically replaces an existing MP4 with the same name.
 
 To render several episodes at once, set `--workers` (default 1). Each process owns its simulator and EGL context.
 Frames within an episode follow the saved action order. Completed videos may appear in a different order from the dump.
