@@ -26,12 +26,15 @@ class Episode:
     chunk_rewards: list[float] = field(default_factory=list)  # the reward of each of the model's actions
     done: bool = False  # the simulator ended the episode
     success: bool = False  # it ended with the task done
+    chunk_steps: list[int] = field(default_factory=list)  # native step count for each model action, including zero
 
     def update(self, result: dict[str, Any]) -> None:
         """Accounts for one of the model's actions by the simulator's ``result``, whose ``actions`` are the native
         actions taken."""
-        self.actions.extend(result["actions"])
+        actions = result["actions"]
+        self.actions.extend(actions)
         self.chunk_rewards.append(float(sum(float(r) for r in result["rewards"])))
+        self.chunk_steps.append(len(actions))
 
         self.num_chunks += 1
         self.done = bool(result["done"])
@@ -46,6 +49,7 @@ class Episode:
             "executed_steps": len(self.actions),
             "num_chunks": self.num_chunks,
             "chunk_rewards": self.chunk_rewards,
+            "chunk_steps": self.chunk_steps,
             "done": self.done,
             "success": self.success,
         }

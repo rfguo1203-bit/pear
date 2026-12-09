@@ -27,13 +27,28 @@ the right view is `wrist`, both in PEAR's evaluation orientation. Use `--camera 
 view, `--line 12` for a 1-based file line, `--limit 5` for a small batch, or `--output-dir /path/to/videos` for a different
 destination. A completed render atomically replaces an existing MP4 with the same name.
 
+To render several episodes at once, set `--workers` (default 1). Each process owns its simulator and EGL context.
+Frames within an episode follow the saved action order. Completed videos may appear in a different order from the dump.
+Mesa renders on the CPU with four llvmpipe threads per simulator, so benchmark a small batch before increasing the
+worker count. The timeout applies to the entire command, including all workers.
+
+```bash
+time "$PYTHON" -m examples.visualization.replay_libero "$DUMP" \
+  --limit 16 --workers 4 --output-dir /path/to/videos
+```
+
 Each video contains the stabilized initial frame and one frame per action at 20 FPS, including the final step. For the
 122-action sample, expect 123 frames. The log reports the first simulator success step and warns if it differs from the
 recorded outcome. Use the same LIBERO checkout, assets and simulator dependencies as the original evaluation. The dump
 identifies the initial state and records the actions, so the video is a simulation replay whose outcome can vary across
 runtime versions.
 
-Run the focused checks with the LIBERO Python. They exercise the dump schema and video writer with a stub scene.
+New evaluation dumps store `extra_fields.episode.chunk_steps`, the number of native simulator steps actually executed
+for each model action chunk. With this field present, replay logs the counts and labels the initial frame and each
+action's turn. A zero-step chunk contributes no frames. Older dumps replay as plain video when the field is absent.
+
+Run the focused checks with the LIBERO Python. They cover dump parsing, video writing with a stub scene, worker dispatch,
+and timeout cleanup.
 
 ```bash
 "$PYTHON" -m unittest examples.visualization.test_replay_libero

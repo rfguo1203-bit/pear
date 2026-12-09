@@ -53,6 +53,7 @@ def test_only_the_environment_ends_an_episode_however_many_actions_it_takes():
     assert states[-1] == AgentState.TERMINATED
     assert harness.loop.end_reason is EndReason.ENV
     assert harness.loop.episode.num_chunks == EPISODE_ACTIONS
+    assert harness.loop.episode.record()["chunk_steps"] == [1] * EPISODE_ACTIONS
 
 
 @pytest.mark.parametrize(
@@ -65,3 +66,4 @@ def test_an_episode_succeeds_when_the_action_that_ends_it_earned_a_reward(done, 
     episode.update({"actions": [[0.0] * 7] * len(rewards), "rewards": rewards, "done": done})
 
     assert (episode.done, episode.success) == (done, is_success)
+    assert episode.record()["chunk_steps"] == [len(rewards)]

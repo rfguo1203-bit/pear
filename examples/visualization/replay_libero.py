@@ -6,23 +6,31 @@ import argparse
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
+from bisect import bisect_left
 from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
-from itertools import islice
+from functools import partial
+from itertools import accumulate, islice
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import imageio.v2 as imageio
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from pear.envs.libero.env import LiberoEnv
 from pear.sim.schemas import ServerContext
 
 logger = logging.getLogger(__name__)
 FPS = 20  # the native LIBERO control frequency
+LOG_FORMAT = "%(levelname)s %(message)s"
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,7 @@ class Episode:
     trial_id: int
     actions: np.ndarray  # (executed_steps, 7), native OSC actions
     success: bool
+    chunk_steps: tuple[int, ...] | None = None
 
     @classmethod
     def from_dump(cls, line: int, data: dict[str, Any]) -> Episode:
@@ -63,7 +72,17 @@ class Episode:
             raise ValueError(f"{len(actions)} actions exceed the {suite} step budget")
         if type(data["success"]) is not bool:
             raise ValueError("expected a boolean episode success flag")
-        return cls(line, uid, suite, task_id, trial_id, actions, data["success"])
+
+        chunk_steps = None
+        if "chunk_steps" in data:
+            steps = data["chunk_steps"]
+            if not isinstance(steps, list) or any(type(n) is not int or n < 0 for n in steps):
+                raise ValueError("chunk_steps must be a list of nonnegative integer step counts")
+            num_chunks = data.get("num_chunks", len(steps))
+            if type(num_chunks) is not int or len(steps) != num_chunks or sum(steps) != executed_steps:
+                raise ValueError("chunk_steps do not match num_chunks or executed_steps")
+            chunk_steps = tuple(steps)
+        return cls(line, uid, suite, task_id, trial_id, actions, data["success"], chunk_steps)
 
     @property
     def name(self) -> str:
@@ -91,9 +110,24 @@ def camera_frame(observation: dict[str, np.ndarray], cameras: tuple[str, ...]) -
     return np.ascontiguousarray(np.concatenate(frames, axis=1) if len(frames) > 1 else frames[0], dtype=np.uint8)
 
 
+def annotate_frame(frame: np.ndarray, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> np.ndarray:
+    image = Image.fromarray(frame)
+    draw = ImageDraw.Draw(image, "RGBA")
+    x0, y0, x1, y1 = draw.textbbox((0, 0), text, font=font)
+    margin, padding = 12, 8
+    top, right = margin, image.width - margin
+    left = right - (x1 - x0) - 2 * padding
+    draw.rounded_rectangle((left, top, right, top + (y1 - y0) + 2 * padding), radius=6, fill=(0, 0, 0, 200))
+    draw.text((left + padding - x0, top + padding - y0), text, fill="white", font=font)
+    return np.asarray(image)
+
+
 def render_episode(episode: Episode, cameras: tuple[str, ...], output: Path) -> int | None:
     """Write the stabilized initial frame and one frame per action. Return the first success step, if any."""
     env = LiberoEnv(episode.suite, episode.task_id, episode.trial_id)
+    sizes = episode.chunk_steps
+    # A zero-step turn contributes no frames. Each step belongs to the first turn that has executed that many steps.
+    turn_ends = tuple(accumulate(sizes)) if sizes is not None else ()
     success_step = None
     try:
         if episode.task_id >= env._benchmark().n_tasks:
@@ -102,10 +136,19 @@ def render_episode(episode: Episode, cameras: tuple[str, ...], output: Path) -> 
         with TemporaryDirectory(dir=output.parent, prefix=".replay-") as temp_dir:
             staged = Path(temp_dir) / output.name
             with imageio.get_writer(staged, fps=FPS, codec="libx264", pixelformat="yuv420p") as writer:
-                writer.append_data(camera_frame(observation, cameras))
+                frame = camera_frame(observation, cameras)
+                font = None
+                if sizes is not None:
+                    font = ImageFont.load_default(size=max(14, frame.shape[0] // 24))
+                    frame = annotate_frame(frame, "Initial", font)
+                writer.append_data(frame)
                 for step, action in enumerate(episode.actions, start=1):
                     observation, _, done, _ = env.scene.step(action)
-                    writer.append_data(camera_frame(observation, cameras))
+                    frame = camera_frame(observation, cameras)
+                    if font is not None:
+                        turn = bisect_left(turn_ends, step) + 1
+                        frame = annotate_frame(frame, f"Turn {turn}", font)
+                    writer.append_data(frame)
                     if done and success_step is None:
                         success_step = step
             if staged.stat().st_size == 0:
@@ -114,6 +157,16 @@ def render_episode(episode: Episode, cameras: tuple[str, ...], output: Path) -> 
     finally:
         env._close_scene()
     return success_step
+
+
+def render_and_report(episode: Episode, cameras: tuple[str, ...], output: Path) -> None:
+    success_step = render_episode(episode, cameras, output)
+    logger.info("Wrote %s, frames=%d, replay_success_step=%s", output, len(episode.actions) + 1, success_step)
+    expected_step = len(episode.actions) if episode.success else None
+    if success_step != expected_step:
+        logger.warning(
+            "%s: replay success step %s differs from the recorded %s", episode.name, success_step, expected_step
+        )
 
 
 def run_with_mesa(argv: list[str], timeout_seconds: int | None) -> int:
@@ -133,12 +186,15 @@ def run_with_mesa(argv: list[str], timeout_seconds: int | None) -> int:
         raise ValueError(f"LIBERO Mesa EGL vendor file not found under {simulator.variables['LIBERO_MESA_DIR']}")
 
     worker = "from examples.visualization.replay_libero import main; raise SystemExit(main(in_simulator=True))"
-    return subprocess.run(
-        [simulator.command[0], "-u", "-c", worker, *argv],
-        env=simulator.variables,
-        timeout=timeout_seconds,
-        check=False,
-    ).returncode
+    command = [simulator.command[0], "-u", "-c", worker, *argv]
+    with subprocess.Popen(command, env=simulator.variables, start_new_session=True) as process:
+        try:
+            return process.wait(timeout=timeout_seconds)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            # Stop the entire batch, including the render workers and their FFmpeg children.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
 
 
 def positive_int(value: str) -> int:
@@ -157,11 +213,14 @@ def main(argv: list[str] | None = None, *, in_simulator: bool = False) -> int:
     parser.add_argument("--limit", type=positive_int, help="process at most this many selected episodes")
     parser.add_argument("--camera", choices=(*LiberoEnv.CAMERAS, "both"), default="both")
     parser.add_argument("--output-dir", type=Path, help="default: a <dump_stem>_videos directory beside the dump")
+    parser.add_argument(
+        "--workers", type=positive_int, default=1, help="concurrent episode render processes (default: 1)"
+    )
     parser.add_argument("--dry-run", action="store_true", help="validate the selected records without opening LIBERO")
-    parser.add_argument("--timeout-seconds", type=positive_int, help="wall-time limit for the render process")
+    parser.add_argument("--timeout-seconds", type=positive_int, help="wall-time limit for the entire replay run")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 
     if not args.jsonl.is_file():
         parser.error(f"eval dump not found: {args.jsonl}")
@@ -176,27 +235,45 @@ def main(argv: list[str] | None = None, *, in_simulator: bool = False) -> int:
 
     output_dir = args.output_dir or args.jsonl.with_name(f"{args.jsonl.stem}_videos")
     cameras = LiberoEnv.CAMERAS if args.camera == "both" else (args.camera,)
-    count = 0
-    for episode in islice(read_episodes(args.jsonl, args.line, args.episode_uid), args.limit):
-        count += 1
-        logger.info(
-            "%s uid=%s, actions=%d, recorded_success=%s",
-            episode.name,
-            episode.uid,
-            len(episode.actions),
-            episode.success,
+    use_pool = args.workers > 1 and not args.dry_run and args.line is None and args.limit != 1
+    # Start with fresh processes so each worker owns its EGL context and simulator state.
+    executor = (
+        ProcessPoolExecutor(
+            max_workers=args.workers,
+            mp_context=get_context("spawn"),
+            initializer=partial(logging.basicConfig, level=logging.INFO, format=LOG_FORMAT),
         )
-        if args.dry_run:
-            continue
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output = output_dir / f"{episode.name}_{args.camera}.mp4"
-        success_step = render_episode(episode, cameras, output)
-        logger.info("Wrote %s, frames=%d, replay_success_step=%s", output, len(episode.actions) + 1, success_step)
-        expected_step = len(episode.actions) if episode.success else None
-        if success_step != expected_step:
-            logger.warning(
-                "%s: replay success step %s differs from the recorded %s", episode.name, success_step, expected_step
+        if use_pool
+        else nullcontext()
+    )
+    count = 0
+    pending: set[Future[None]] = set()
+    with executor as pool:
+        for episode in islice(read_episodes(args.jsonl, args.line, args.episode_uid), args.limit):
+            count += 1
+            logger.info(
+                "%s uid=%s, actions=%d, recorded_success=%s",
+                episode.name,
+                episode.uid,
+                len(episode.actions),
+                episode.success,
             )
+            if episode.chunk_steps is not None:
+                logger.info("Native steps per turn: %s", list(episode.chunk_steps))
+            if args.dry_run:
+                continue
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output = output_dir / f"{episode.name}_{args.camera}.mp4"
+            if pool is None:
+                render_and_report(episode, cameras, output)
+            else:
+                pending.add(pool.submit(render_and_report, episode, cameras, output))
+                if len(pending) == args.workers:
+                    finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        future.result()
+        for future in pending:
+            future.result()
     if not count:
         parser.error("no matching episodes found")
     return 0

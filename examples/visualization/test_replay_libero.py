@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +23,51 @@ def episode_dump() -> dict:
     }
 
 
+def write_worker_pid(_episode: replay.Episode, _cameras: tuple[str, ...], output: Path) -> None:
+    output.write_text(str(os.getpid()), encoding="utf-8")
+
+
 class ReplayTest(unittest.TestCase):
+    def test_parallel_replay_dispatches_selected_episodes_to_child_processes(self) -> None:
+        row = {"extra_fields": {"episode": episode_dump()}}
+        with tempfile.TemporaryDirectory() as directory:
+            dump = Path(directory) / "eval_800.jsonl"
+            dump.write_text((json.dumps(row) + "\n") * 4, encoding="utf-8")
+            output = Path(directory) / "videos"
+            argv = [str(dump), "--output-dir", str(output), "--workers", "2", "--limit", "3"]
+            with patch.object(replay, "render_and_report", write_worker_pid):
+                self.assertEqual(replay.main(argv + ["--dry-run"]), 0)
+                self.assertFalse(output.exists())
+                self.assertEqual(replay.main(argv, in_simulator=True), 0)
+
+            files = sorted(output.glob("*.mp4"))
+            self.assertEqual(
+                [path.name for path in files],
+                [f"line_{line:06d}_libero_object_task_09_trial_26_both.mp4" for line in range(1, 4)],
+            )
+            for path in files:
+                self.assertNotEqual(int(path.read_text(encoding="utf-8")), os.getpid())
+
+    def test_mesa_timeout_kills_the_render_process_group(self) -> None:
+        simulator = SimpleNamespace(
+            command=["libero-python"],
+            variables={"LIBERO_CONFIG_PATH": "/config", "__EGL_VENDOR_LIBRARY_FILENAMES": "/mesa.json"},
+        )
+        with (
+            patch.dict(os.environ, LIBERO_PYTHON="libero-python", LIBERO_MESA_DIR="/mesa", LIBERO_CONFIG_PATH="/config"),
+            patch.object(replay.LiberoEnv, "setup_env", return_value=([simulator], 1)),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(replay.subprocess, "Popen") as popen,
+            patch.object(replay.os, "killpg") as kill_group,
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.pid = 42
+            process.wait.side_effect = subprocess.TimeoutExpired(simulator.command, 2)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                replay.run_with_mesa(["dump.jsonl", "--workers", "2"], timeout_seconds=2)
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            kill_group.assert_called_once_with(42, replay.signal.SIGKILL)
+
     def test_reads_nested_episode_and_rejects_an_incomplete_action_history(self) -> None:
         episode = episode_dump()
         with tempfile.TemporaryDirectory() as directory:
@@ -32,6 +78,7 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(parsed.line, 2)
             self.assertEqual((parsed.suite, parsed.task_id, parsed.trial_id), ("libero_object", 9, 26))
             self.assertEqual(parsed.actions.tolist(), episode["actions"])
+            self.assertIsNone(parsed.chunk_steps)
             self.assertEqual(list(replay.read_episodes(path, None, "row-1")), [])
 
             episode["executed_steps"] = 3
@@ -39,10 +86,15 @@ class ReplayTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "eval_800.jsonl:1:.*executed_steps"):
                 list(replay.read_episodes(path, 1, None))
 
-    def test_writes_initial_and_all_action_frames_to_video(self) -> None:
-        episode = replay.Episode.from_dump(1, episode_dump())
+    def test_rejects_inconsistent_turn_steps(self) -> None:
+        for num_chunks, steps in ((2, [1, 0]), (3, [1, 1]), (2, [-1, 3])):
+            with self.subTest(num_chunks=num_chunks, steps=steps):
+                with self.assertRaisesRegex(ValueError, "chunk_steps"):
+                    replay.Episode.from_dump(1, dict(episode_dump(), num_chunks=num_chunks, chunk_steps=steps))
+
+    def test_writes_all_frames_and_labels_turns_only_when_recorded(self) -> None:
         observed_actions = []
-        frame = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+        frame = np.arange(64 * 64 * 3).astype(np.uint8).reshape(64, 64, 3)
         observation = {"agentview_image": frame, "robot0_eye_in_hand_image": np.zeros_like(frame)}
 
         def step(action: np.ndarray) -> tuple:
@@ -58,12 +110,23 @@ class ReplayTest(unittest.TestCase):
             patch.object(replay.LiberoEnv, "_bind_rendering"),
             patch.object(replay.LiberoEnv, "_benchmark", return_value=SimpleNamespace(n_tasks=10)),
             patch.object(replay.LiberoEnv, "_open_scene", open_scene),
+            patch.object(replay, "annotate_frame", wraps=replay.annotate_frame) as annotate,
         ):
             output = Path(directory) / "replay.mp4"
-            self.assertEqual(replay.render_episode(episode, ("agentview", "wrist"), output), 1)
-            self.assertEqual(count_frames_and_secs(str(output))[0], 3)
+            cases = [
+                (dict(episode_dump(), num_chunks=3), []),
+                (dict(episode_dump(), num_chunks=3, chunk_steps=[1, 0, 1]), ["Initial", "Turn 1", "Turn 3"]),
+            ]
+            for data, labels in cases:
+                with self.subTest(chunk_steps=data.get("chunk_steps")):
+                    annotate.reset_mock()
+                    observed_actions.clear()
+                    episode = replay.Episode.from_dump(1, data)
+                    self.assertEqual(replay.render_episode(episode, ("agentview", "wrist"), output), 1)
+                    self.assertEqual(count_frames_and_secs(str(output))[0], 3)
+                    self.assertEqual(observed_actions, data["actions"])
+                    self.assertEqual([call.args[1] for call in annotate.call_args_list], labels)
 
-        self.assertEqual(observed_actions, episode_dump()["actions"])
         combined = replay.camera_frame(observation, ("agentview", "wrist"))
-        np.testing.assert_array_equal(combined[:, :16], frame[::-1, ::-1])
-        np.testing.assert_array_equal(combined[:, 16:], observation["robot0_eye_in_hand_image"])
+        np.testing.assert_array_equal(combined[:, :64], frame[::-1, ::-1])
+        np.testing.assert_array_equal(combined[:, 64:], observation["robot0_eye_in_hand_image"])
