@@ -16,8 +16,8 @@ GPUs. LIBERO uses CPU rendering, with LIBERO_SERVERS_PER_NODE=16 by default.
 
 STEPS defaults to 2 for a smoke run. Set STEPS for a longer run. Use a fresh RUN
 to initialize from MODEL. Reusing RUN resumes its own RL checkpoint.
-Defaults: BATCH=8 episode groups, N=4 rollouts per group, MAX_PROMPT=4096,
-MAX_RESPONSE=32768, SESSIONS_PER_REPLICA=4, ENABLE_THINKING=false.
+Defaults: BATCH=16 effective episode groups, N=4 rollouts per group, MAX_PROMPT=4096,
+MAX_RESPONSE=49152, SESSIONS_PER_REPLICA=4, ENABLE_THINKING=false.
 Set ENABLE_THINKING to match the SFT evaluation. When enabling in-training
 validation, supply VAL_EPISODES with a separate dev split. Keep the test split
 for a paired evaluation after exporting an RL checkpoint.
@@ -47,12 +47,12 @@ VERL_SRC=$ROOT/3rdparty/verl/src
 LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
 
 ACTOR_GPUS=${ACTOR_GPUS:-4}
-BATCH=${BATCH:-8}
+BATCH=${BATCH:-16}
 N=${N:-4}
 STEPS=${STEPS:-2}
 EPOCHS=${EPOCHS:-100}
 MAX_PROMPT=${MAX_PROMPT:-4096}
-MAX_RESPONSE=${MAX_RESPONSE:-32768}
+MAX_RESPONSE=${MAX_RESPONSE:-49152}
 LIBERO_SERVERS_PER_NODE=${LIBERO_SERVERS_PER_NODE:-16}
 LIBERO_SCENE_REUSE=${LIBERO_SCENE_REUSE:-0}
 
@@ -98,18 +98,17 @@ ARGS=(
   "${MODEL_ROLLOUT_ARGS[@]}"
   actor_rollout_ref.model.lora_rank=0
   actor_rollout_ref.model.mtp.enable_rollout=false
-  actor_rollout_ref.model.use_fused_kernels=true
-  actor_rollout_ref.model.fused_kernel_options.impl_backend=torch
+  # Stock fused log-probs do not expose the learner logits required for score centering.
+  actor_rollout_ref.model.use_fused_kernels=false
   actor_rollout_ref.actor.fsdp_config.fsdp_size="$ACTOR_GPUS"
   actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1
   actor_rollout_ref.actor.ppo_mini_batch_size="$BATCH"
   actor_rollout_ref.actor.ppo_max_token_len_per_gpu="$MAX_MODEL_LEN"
   actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="$MAX_MODEL_LEN"
-  # The stock fused log-prob path does not return the top-K logits score centering needs.
-  # Keep PEAR's GRPO advantage, DAPO filtering and bypass-mode REINFORCE.
-  algorithm.rollout_correction.score_centering=false
-  actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=false
-  actor_rollout_ref.rollout.topk_log_probs=0
+  # Match the 27B recipe's score centering on the sampler's top-32 log-probs.
+  algorithm.rollout_correction.score_centering=true
+  actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=true
+  actor_rollout_ref.rollout.topk_log_probs=32
   actor_rollout_ref.rollout.nnodes=1
   actor_rollout_ref.rollout.n_gpus_per_node="$ROLLOUT_GPUS"
   actor_rollout_ref.rollout.n="$N"
