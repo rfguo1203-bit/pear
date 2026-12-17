@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run veRL's local torchrun SFT trainer on captured PEAR trajectories.
+# Run veRL SFT on captured PEAR trajectories, optionally mixed 50:50 with Fast-RUA VQA.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -18,9 +18,16 @@ TURNS_PER_SAMPLE=${TURNS_PER_SAMPLE:-0}
 LR=${LR:-1e-5}
 EPOCHS=${EPOCHS:-2}
 VAL_CAPTURE=${VAL_CAPTURE:-}
+GENERAL_DATA=${GENERAL_DATA:-}
+MIX_SEED=${MIX_SEED:-42}
+PREFLIGHT_ONLY=${PREFLIGHT_ONLY:-0}
 
 if (( GPUS < 1 || BATCH_SIZE < GPUS || BATCH_SIZE % GPUS != 0 )); then
   echo "BATCH_SIZE must be a positive multiple of GPUS" >&2
+  exit 1
+fi
+if [[ -n $GENERAL_DATA ]] && (( BATCH_SIZE < 2 || BATCH_SIZE % 2 != 0 )); then
+  echo "Mixed SFT requires an even BATCH_SIZE >= 2" >&2
   exit 1
 fi
 if [[ ! -f $MODEL/config.json ]]; then
@@ -41,6 +48,14 @@ PREFLIGHT=(
   --model "$MODEL" --train "$TRAIN_CAPTURE" --target "$TARGET" --max-length "$MAX_LENGTH"
   --turns-per-sample "$TURNS_PER_SAMPLE" --batch-size "$BATCH_SIZE"
 )
+TRAINER=verl.trainer.sft_trainer
+MIX_OPTIONS=()
+if [[ -n $GENERAL_DATA ]]; then
+  GENERAL_DATA=$(readlink -f "$GENERAL_DATA")
+  PREFLIGHT+=(--general-data "$GENERAL_DATA" --mix-seed "$MIX_SEED" --epochs "$EPOCHS")
+  MIX_OPTIONS=("+data.pear_general_dir='$GENERAL_DATA'" "+data.pear_mix_seed=$MIX_SEED")
+  TRAINER=pear.sft.mixed_trainer
+fi
 VALIDATION=()
 if [[ -n $VAL_CAPTURE ]]; then
   VAL_CAPTURE=$(readlink -f "$VAL_CAPTURE")
@@ -50,7 +65,10 @@ fi
 
 mkdir -p "$RUN"
 python -m pear.sft.dataset "${PREFLIGHT[@]}" | tee "$RUN/preflight.jsonl"
-torchrun --standalone --local-addr=127.0.0.1 --nproc_per_node="$GPUS" -m verl.trainer.sft_trainer \
+if [[ $PREFLIGHT_ONLY == 1 ]]; then
+  exit 0
+fi
+torchrun --standalone --local-addr=127.0.0.1 --nproc_per_node="$GPUS" -m "$TRAINER" \
   "model.path='$MODEL'" \
   model.enable_gradient_checkpointing=true \
   model.use_fused_kernels=true \
@@ -73,4 +91,4 @@ torchrun --standalone --local-addr=127.0.0.1 --nproc_per_node="$GPUS" -m verl.tr
   'trainer.logger=[console]' \
   'checkpoint.save_contents=[model,optimizer,extra,hf_model]' \
   "hydra.run.dir='$RUN/hydra'" \
-  "${VALIDATION[@]}" "$@" 2>&1 | tee -a "$RUN/train.log"
+  "${VALIDATION[@]}" "${MIX_OPTIONS[@]}" "$@" 2>&1 | tee -a "$RUN/train.log"

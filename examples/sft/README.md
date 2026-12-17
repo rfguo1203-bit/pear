@@ -121,3 +121,71 @@ bash examples/sft/export_qwen3_5_2b_lora.sh \
 从训练分片重建基础权重和 adapter，用 FP32 合并，再保存 BF16 权重和 processor。输出目录应为新路径，
 并在导出过程中为临时副本预留磁盘空间。输出下的 `lora_adapter/` 可以与训练时的基础模型配对复用。
 闭环评估时用 `MODEL=$lora_model`，其余设置与原始 2B 评测一致。若训练 `TARGET=reasoning`，两端评测都开启推理。
+
+## 50:50 机器人轨迹 + Fast-RUA 通用 VQA 联合 SFT
+
+数据使用 [Fast-RUA-SFT-VQA](https://huggingface.co/datasets/Haodong082399/Fast-RUA-SFT-VQA) 发布的
+100,722 条 VQA teacher responses。它包含教师 Qwen3.8-27B 的 thinking-mode 回答。请在 H100
+服务器下载一次并在本地解压图片（`answers.jsonl`、`answers.index`、`source.json` 和 `images/`
+需要位于同一目录）。数据集约 31.6 GB，解压还需额外空间；使用前请确认各视觉数据来源的授权范围，
+部分数据仅限非商业研究/教育用途。
+
+```bash
+export GENERAL_DATA="$WORK_DIR/datasets/Fast-RUA-SFT-VQA"
+"$WORK_DIR/envs/verl/bin/hf" download Haodong082399/Fast-RUA-SFT-VQA \
+  --repo-type dataset --local-dir "$GENERAL_DATA"
+for f in "$GENERAL_DATA"/images_shards/images_*.tar; do
+  tar -xf "$f" -C "$GENERAL_DATA"
+done
+```
+
+设置 `GENERAL_DATA` 即开启混训，全参和 LoRA 使用同一个数据入口；不设置时继续走原来的纯轨迹 trainer。
+以下示例假设已经完成 LIBERO 成功轨迹采集，并使用独立的混训 RUN：
+
+```bash
+export TRAIN_CAPTURE=/path/to/deduplicated/trajectories
+export GPUS=8 BATCH_SIZE=16 MAX_LENGTH=65536 EPOCHS=1
+export MIX_SEED=42
+# 只做数据预检，不启动 torchrun
+RUN="$WORK_DIR/runs/libero-lora-mix-preflight" PREFLIGHT_ONLY=1 \
+  bash examples/sft/train_qwen3_5_2b_lora.sh
+
+RUN="$WORK_DIR/runs/libero-lora-mix-smoke" \
+  bash examples/sft/train_qwen3_5_2b_lora.sh trainer.total_training_steps=1
+
+# 正式训练（新目录，避免从冒烟 checkpoint 续训）
+RUN="$WORK_DIR/runs/libero-lora-mix" EPOCHS=10 \
+  bash examples/sft/train_qwen3_5_2b_lora.sh
+```
+
+全参混训改用 `train_qwen3_5_2b.sh`（保留 `GENERAL_DATA`，使用新的 RUN）；关闭混训时
+执行 `unset GENERAL_DATA`，再按原来的纯轨迹训练命令启动。H100 环境中可先运行单元测试：
+
+```bash
+"$WORK_DIR/envs/verl/bin/python" -m pytest tests/sft/test_general_mix_on_cpu.py -q
+```
+
+- 混合按 **训练样本数**：机器人侧每个完整轨迹（或每个 `TURNS_PER_SAMPLE` 窗口）算一个样本，
+  VQA 侧每条 conversation 算一个样本，每个全局 optimizer batch 各占一半。全局 batch 必须为
+  大于等于 2 的偶数，并能被 DP 并行度整除。
+- 一轮覆盖全部机器人样本，只为最后一个 batch 补齐少量机器人样本；VQA 从固定 seed 的
+  打乱排列中按 epoch 连续选取，只有用完一整个 bank 才重新打乱。无需将全部 100k VQA 样本混入每轮。
+- 与 Fast-RUA 一致，loss 是两个数据源各自 supervised-token mean 的等权和：
+  `0.5 * robot_loss + 0.5 * vqa_loss`。veRL FSDP 在动态 microbatch 拆分前完成跨数据并行 rank
+  的全局监督 token 计数，通过数值 loss mask 加权；即使两类样本的回答长度不同，也不会因 token 数量
+  差异而改变两个数据源的 loss 权重。
+- 机器人侧保持原来的 `TARGET=action` / `TARGET=reasoning` 监督方式；VQA 使用 2B 自己的
+  tokenizer、chat template 与 vision processor 重编码，保留 teacher 的最终思考与文本回答。
+  历史问答、user prompt、图像 token 均不参与 VQA loss。不会把 27B 的 token IDs 或 prompt hash
+  当作 2B 的输入/标签。
+- `VAL_CAPTURE` 仍然只做机器人验证，不混入训练用的 VQA bank。通用能力需另外用留出的 VQA/通用 benchmark 验证。
+- 预检会处理全部机器人训练/验证样本，并检查计划 epoch 每轮抽到的 VQA 样本的真实 2B token 长度、
+  图像 token、M-RoPE 和 loss mask（跨轮重复的 VQA 只预检一次）；不会截断超长答案或静默丢掉缺失图片。
+  在 `preflight.jsonl` 中查看 `train_mix` 记录，确认每轮 samples 相等，以及监督 token 数、
+  最大长度和 optimizer steps。可加 `PREFLIGHT_ONLY=1` 仅执行数据预检，不启动训练。
+  混训时请通过脚本的环境变量设置 batch、epoch、模型和数据参数，不要用 Hydra override 绕过预检。
+- 保持 `MIX_SEED`、数据版本、batch、并行度和轨迹分段设置不变才能在相同 RUN 中续训；
+  数据变更时使用新 RUN。
+
+设计参考 [Fast-RUA SFT](https://github.com/roboterax/Fast-RUA/tree/main/sft)，继续复用现有
+veRL FSDP2 / LoRA / checkpoint 与导出流程，不引入新的训练框架。
