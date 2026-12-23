@@ -31,7 +31,8 @@ class FastRUAVQADataset(Dataset):
     for a different student processor. Use the index solely for byte offsets.
     """
 
-    def __init__(self, root: str | Path, tokenizer, processor, max_length: int) -> None:
+    def __init__(self, root: str | Path, tokenizer, processor, max_length: int,
+                 answer_source: str = "27b") -> None:
         self.root = Path(root)
         self.path = self.root / "answers.jsonl"
         self.tokenizer = tokenizer
@@ -42,11 +43,12 @@ class FastRUAVQADataset(Dataset):
         if max_length <= 0:
             raise ValueError("max_length must be positive")
         meta = json.loads((self.root / "source.json").read_text())
+        formats = {"27b": "qwen-native-last-answer-v1", "2b": "pear-2b-vqa-v1"}
         if (
-            meta.get("format") != "qwen-native-last-answer-v1"
+            answer_source not in formats or meta.get("format") != formats[answer_source]
             or meta.get("teacher_supervision") != "full-thinking-v1"
         ):
-            raise ValueError(f"{self.root}: expected the released Fast-RUA full-thinking VQA snapshot")
+            raise ValueError(f"{self.root}: expected {answer_source} full-thinking VQA snapshot")
         if not (self.root / "images").is_dir():
             raise ValueError(f"{self.root}: extract images_shards/*.tar before training")
         size = self.path.stat().st_size

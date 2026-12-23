@@ -157,3 +157,44 @@ def test_missing_image_or_invalid_target_fails(tmp_path):
             {"role": "user", "content": "Question"},
             {"role": "assistant", "content": ""},
         ], "test")
+
+
+def test_generate_and_select_2b(tmp_path):
+    from pear.sft.generate_vqa_2b import atomic, parse_reply, publish, request
+
+    root = vqa_fixture(tmp_path)
+    original = (root / "answers.jsonl").read_bytes()
+    prompt = request(json.loads(original), root, DummyProcessor())
+    assert "Blue." not in prompt["prompt"]
+    out = tmp_path / "student"
+    (out / "chunks").mkdir(parents=True)
+    reply = parse_reply("Check.</think>\n\nGreen.<|im_end|>", "stop")
+    atomic(out / "chunks/00000000.json", [[reply, 10], [None, 12]])
+    publish(root, out, [0, 0], 2, {})
+    assert (root / "answers.jsonl").read_bytes() == original
+    assert (out / "rejected.txt").read_text().strip() == "chartqa/test"
+    with pytest.raises(ValueError, match="expected 27b"):
+        FastRUAVQADataset(out, DummyTokenizer(), DummyProcessor(), 8)
+    with pytest.raises(ValueError, match="expected 2b"):
+        FastRUAVQADataset(root, DummyTokenizer(), DummyProcessor(), 8, "2b")
+
+    class StudentTokenizer(DummyTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            assert text == "Check.</think>\n\nGreen."
+            return [11, 12, 13]
+
+    ds = FastRUAVQADataset(out, StudentTokenizer(), DummyProcessor(), 8, "2b")
+    assert len(ds) == 1
+    assert "teacher_ids" not in ds.row(0)
+    assert ds[0]["input_ids"].tolist()[-4:] == [11, 12, 13, 98]
+    assert ds[0]["loss_mask"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("text,finish", [
+    ("thinking</think>answer", "length"), ("missing boundary", "stop"),
+    ("thinking</think>  ", "stop"), ("a</think>b</think>c", "stop"),
+])
+def test_invalid_generation_is_rejected(text, finish):
+    from pear.sft.generate_vqa_2b import parse_reply
+
+    assert parse_reply(text, finish) is None

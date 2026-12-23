@@ -189,3 +189,44 @@ RUN="$WORK_DIR/runs/libero-lora-mix" EPOCHS=10 \
 
 设计参考 [Fast-RUA SFT](https://github.com/roboterax/Fast-RUA/tree/main/sft)，继续复用现有
 veRL FSDP2 / LoRA / checkpoint 与导出流程，不引入新的训练框架。
+
+### 可选实验：用训练前的 Qwen3.5-2B 重新生成通用监督
+
+在 H100 上从 PEAR 根目录运行，沿用准备阶段的 `WORK_DIR` 与 `TRAIN_CAPTURE`。
+`GENERAL_DATA` 指向原始解压目录，`GENERAL_2B_DATA` 使用独立的新目录。
+先用未进行机器人 SFT 的学生权重生成，确保与计划训练的初始化权重相同。
+
+```bash
+export GENERAL_DATA=/path/to/Fast-RUA-SFT-VQA
+export GENERAL_2B_DATA="${GENERAL_DATA}-2B"
+export MODEL="$WORK_DIR/models/Qwen3.5-2B"
+py="$WORK_DIR/envs/verl/bin/python"
+PYTHONPATH="$PWD:$PWD/3rdparty/verl/src:${PYTHONPATH:-}" "$py" -m pytest -q tests/sft/test_general_mix_on_cpu.py
+CUDA_VISIBLE_DEVICES=0 "$py" -m pear.sft.generate_vqa_2b \
+  --source "$GENERAL_DATA" --model "$MODEL" --output "$GENERAL_2B_DATA-smoke" --limit 32
+cat "$GENERAL_2B_DATA-smoke/source.json"
+# 检查 trainable、rejected 与抽样回答，再生成全量
+CUDA_VISIBLE_DEVICES=0 "$py" -m pear.sft.generate_vqa_2b \
+  --source "$GENERAL_DATA" --model "$MODEL" --output "$GENERAL_2B_DATA"
+```
+
+默认单卡离线 vLLM，批量 64，thinking 模式，采样温度 0.6、top_p 0.95、top_k 20，
+上下文 65536，最多生成 8192 token。可用 `--help` 查看参数。遇到超长输入时增加
+`--context` 并使用新输出目录。相同参数重跑会复用已完成的 chunks，请勿原地替换模型权重或图片。
+输出复用原图软链接，必须保留原图路径。只替换最后一轮 assistant，保留历史对话。
+截断和格式错误的回答列入 rejected.txt，不自动回填 27B。过滤后样本集可能变化，未验证答案正确性。
+输出是 PEAR 专用格式，不含原教师 token IDs。只有生成结束写出 source.json 后才能用于训练。
+
+```bash
+export GPUS=8 BATCH_SIZE=16 MAX_LENGTH=65536 EPOCHS=1
+GENERAL_TARGET=2b PREFLIGHT_ONLY=1 RUN="$WORK_DIR/runs/mix-2b-check" \
+  bash examples/sft/train_qwen3_5_2b_lora.sh
+GENERAL_TARGET=2b RUN="$WORK_DIR/runs/mix-2b-smoke" \
+  bash examples/sft/train_qwen3_5_2b_lora.sh trainer.total_training_steps=1
+GENERAL_TARGET=2b EPOCHS=10 RUN="$WORK_DIR/runs/mix-2b" \
+  bash examples/sft/train_qwen3_5_2b_lora.sh
+```
+
+检查 preflight.jsonl 的 train_mix.general_target。选 `GENERAL_TARGET=27b`（默认）时使用
+`GENERAL_DATA`，选 `2b` 时只使用 `GENERAL_2B_DATA`。切换时换新 RUN。全参脚本支持相同开关。
+保持机器人 TARGET 和 50:50 权重不变。只跑纯轨迹时取消 GENERAL_TARGET 和 GENERAL_DATA。

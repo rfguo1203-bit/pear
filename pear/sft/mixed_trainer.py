@@ -36,7 +36,8 @@ class MixedSFTTrainer(SFTTrainer):
         if self.config.engine.strategy not in ("fsdp", "fsdp2") or config.pad_mode != "no_padding":
             raise ValueError("Mixed SFT requires the veRL FSDP no-padding engine")
         general = FastRUAVQADataset(
-            config.pear_general_dir, self.model_config.tokenizer, self.model_config.processor, config.max_length
+            config.pear_general_dir, self.model_config.tokenizer, self.model_config.processor, config.max_length,
+            config.get("pear_general_target", "27b"),
         )
         self.train_dataset = MixedSFTDataset(self.train_dataset, general)
         self.train_sampler = BalancedMixSampler(

@@ -19,6 +19,12 @@ LR=${LR:-1e-5}
 EPOCHS=${EPOCHS:-2}
 VAL_CAPTURE=${VAL_CAPTURE:-}
 GENERAL_DATA=${GENERAL_DATA:-}
+GENERAL_TARGET=${GENERAL_TARGET:-27b}
+case "$GENERAL_TARGET" in
+  27b) ;;
+  2b) GENERAL_DATA=${GENERAL_2B_DATA:?Set GENERAL_2B_DATA to the generated PEAR 2B bank} ;;
+  *) echo "GENERAL_TARGET must be 27b or 2b" >&2; exit 1 ;;
+esac
 MIX_SEED=${MIX_SEED:-42}
 PREFLIGHT_ONLY=${PREFLIGHT_ONLY:-0}
 
@@ -52,8 +58,8 @@ TRAINER=verl.trainer.sft_trainer
 MIX_OPTIONS=()
 if [[ -n $GENERAL_DATA ]]; then
   GENERAL_DATA=$(readlink -f "$GENERAL_DATA")
-  PREFLIGHT+=(--general-data "$GENERAL_DATA" --mix-seed "$MIX_SEED" --epochs "$EPOCHS")
-  MIX_OPTIONS=("+data.pear_general_dir='$GENERAL_DATA'" "+data.pear_mix_seed=$MIX_SEED")
+  PREFLIGHT+=(--general-target "$GENERAL_TARGET" --general-data "$GENERAL_DATA" --mix-seed "$MIX_SEED" --epochs "$EPOCHS")
+  MIX_OPTIONS=("+data.pear_general_target='$GENERAL_TARGET'" "+data.pear_general_dir='$GENERAL_DATA'" "+data.pear_mix_seed=$MIX_SEED")
   TRAINER=pear.sft.mixed_trainer
 fi
 VALIDATION=()

@@ -236,7 +236,9 @@ def preflight(args: argparse.Namespace) -> None:
             from pear.sft.general import FastRUAVQADataset
             from pear.sft.mix import BalancedMixSampler
 
-            general = FastRUAVQADataset(args.general_data, tokenizer, processor, args.max_length)
+            general = FastRUAVQADataset(
+                args.general_data, tokenizer, processor, args.max_length, args.general_target
+            )
             sampler = BalancedMixSampler(len(dataset), len(general), args.batch_size, 1, 0, args.mix_seed)
             checked = {}
             for epoch in range(args.epochs):
@@ -252,6 +254,7 @@ def preflight(args: argparse.Namespace) -> None:
                     json.dumps(
                         {
                             "split": "train_mix",
+                            "general_target": args.general_target,
                             "epoch": epoch + 1,
                             "robot_samples": len(robot_indices),
                             "robot_padded_samples": len(robot_indices) - len(dataset),
@@ -280,6 +283,7 @@ def main() -> None:
     parser.add_argument("--max-length", type=int, default=16384)
     parser.add_argument("--turns-per-sample", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--general-target", choices=["27b", "2b"], default="27b")
     parser.add_argument("--general-data", help="Extracted Fast-RUA-SFT-VQA snapshot (train only)")
     parser.add_argument("--mix-seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=1, help="Preflight VQA draws for each planned mixed epoch")
